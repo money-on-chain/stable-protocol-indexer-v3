@@ -1,5 +1,5 @@
-pymongo==4.18.3
-web3==5.31.4
-pebble==5.1.1
-hexbytes==0.3.0
-eth-abi==2.2.0
+pymongo==4.20.2
+web3==8.0.0
+eth-abi==6.0.0
+hexbytes==2.0.0
+pebble==5.2.3
