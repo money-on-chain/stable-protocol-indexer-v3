@@ -3,7 +3,7 @@
   run_sample.py raw  <config.json> <mongo_uri> <db> <sample.json>   re-fetch the sample blocks from the node (index_raw_tx)
   run_sample.py logs <config.json> <mongo_uri> <db>                 decode the raw_transactions already in <db>
 
-Run it inside the indexer image under test (code at /home/www-data/app). NODE_URI overrides the config's node.
+Run it inside the indexer image under test (code at /home/www-data/app); works with indexer v1 and v3. NODE_URI overrides the config's node.
 Node errors are retried like production does (progress is per block / per tx, so a retry resumes).
 """
 import json
@@ -44,7 +44,11 @@ def main():
 
     t0 = time.time()
     t = retry("init", lambda: StableIndexerTasks(cfg))
-    t.create_core_mongo_index()
+    if hasattr(t, "create_core_mongo_index"):  # indexer v3
+        t.create_core_mongo_index()
+    else:  # indexer v1
+        from indexer.base.indexes import ensure_core_indexes
+        ensure_core_indexes(t.connection_helper.mongo_collection)
 
     if mode == "raw":
         with open(sys.argv[5]) as f:
