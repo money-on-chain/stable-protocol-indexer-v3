@@ -18,7 +18,7 @@
   },
   "scan_raw_transactions": {
     "confirm_blocks": 30,
-    "blocks_recession": 1,
+    "blocks_recession": 3,
     "from_block": 8833536,
     "to_block": 0,
     "max_blocks_to_process": 100
