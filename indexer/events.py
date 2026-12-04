@@ -970,6 +970,19 @@ def queue_params_from_tx_input(moc_contract, moc_address, tx_from, tx_to, tx_inp
     return values[:-2] + [tx_from] + values[-2:]
 
 
+def queue_params_from_contract(queue_contract, queue_getter, oper_id, block_number):
+    """Raw queue params read from MocQueue at the block the operation was queued in: they are deleted when
+    it executes, often only a few blocks later, so reading `latest` can already return empty params.
+    Falls back to `latest` if the node can't serve that block's state."""
+    getter = getattr(queue_contract.sc.functions, queue_getter)(oper_id)
+    try:
+        return getter.call(block_identifier=block_number)
+    except Exception as e:
+        log.warning("MocQueue {0}({1}) at block {2} failed ({3}); reading latest".format(
+            queue_getter, oper_id, block_number, e))
+        return getter.call()
+
+
 def build_queue_params(fields, raw_params, tp_addresses):
     d_params = dict()
     for field, value in zip(fields, raw_params):
@@ -1074,8 +1087,8 @@ class EventMocQueueOperationQueued(BaseEvent):
         collection = self.connection_helper.mongo_collection('operations')
 
         # Queue params, in MocQueue struct order. Taken from the input of the tx that queued the operation
-        # (deterministic); MocQueue deletes them once the operation is executed, which usually happens in
-        # the same block, so reading them from the contract only works if the tx did not call MocCA directly.
+        # (deterministic); if the tx did not call MocCA directly, read from MocQueue at the queued block
+        # (they are deleted once the operation executes, which usually happens in the same block).
         operation = None
         d_params = dict()
         if d_event["operType_"] in QUEUE_OPERATIONS:
@@ -1084,8 +1097,10 @@ class EventMocQueueOperationQueued(BaseEvent):
                 self.contracts_loaded["Moc"][self.bucket_index], self.contracts_addresses["Moc"][self.bucket_index],
                 parsed.get("tx_from"), parsed.get("tx_to"), parsed.get("tx_input"), moc_function)
             if raw_params is None:
-                raw_params = getattr(self.contracts_loaded["MocQueue"][self.bucket_index].sc.functions,
-                                     queue_getter)(d_event["operId_"]).call()
+                # queued through another contract (e.g. an arbitrage bot): read MocQueue at the queued block
+                raw_params = queue_params_from_contract(
+                    self.contracts_loaded["MocQueue"][self.bucket_index], queue_getter, d_event["operId_"],
+                    d_event["blockNumber"])
             d_params = build_queue_params(fields, raw_params, self.contracts_addresses["TP"])
 
         d_oper = OrderedDict()

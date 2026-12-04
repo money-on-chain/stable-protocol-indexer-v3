@@ -5,7 +5,8 @@ from types import SimpleNamespace
 
 from web3 import Web3
 
-from indexer.events import QUEUE_OPERATIONS, build_queue_params, queue_params_empty, queue_params_from_tx_input
+from indexer.events import (QUEUE_OPERATIONS, build_queue_params, queue_params_empty, queue_params_from_contract,
+                            queue_params_from_tx_input)
 
 ABI_PATH = os.path.join(os.path.dirname(__file__), '..', 'indexer', 'abi', 'MocCARC20.abi')
 MOC = Web3.to_checksum_address("0xa27024ed70035e46dba712609fc2afa1c97aa36a")
@@ -57,3 +58,35 @@ def test_queue_params_empty():
     assert queue_params_empty({'sender': None})
     assert queue_params_empty({'sender': '0x0000000000000000000000000000000000000000'})
     assert not queue_params_empty({'sender': SENDER})
+
+
+class FakeQueue:
+    """MocQueue stand-in: params exist up to the block the operation executes in, then are deleted."""
+
+    def __init__(self, executed_at, params, fail_historical=False):
+        self.executed_at, self.params, self.fail_historical, self.calls = executed_at, params, fail_historical, []
+        self.sc = SimpleNamespace(functions=self)
+
+    def operationsMintTC(self, oper_id):
+        return SimpleNamespace(call=lambda block_identifier='latest': self._call(block_identifier))
+
+    def _call(self, block):
+        self.calls.append(block)
+        if block != 'latest' and self.fail_historical:
+            raise ValueError("missing trie node")
+        if block == 'latest' or block >= self.executed_at:
+            return [0, 0, VENDOR, VENDOR, VENDOR]
+        return self.params
+
+
+def test_contract_read_at_queued_block_after_execution():
+    params = [10, 20, SENDER, RECIPIENT, VENDOR]
+    queue = FakeQueue(executed_at=108, params=params)
+    assert queue_params_from_contract(queue, 'operationsMintTC', 7, 100) == params
+    assert queue.calls == [100]
+
+
+def test_contract_read_falls_back_to_latest_if_node_has_no_state():
+    queue = FakeQueue(executed_at=108, params=[10, 20, SENDER, RECIPIENT, VENDOR], fail_historical=True)
+    assert queue_params_from_contract(queue, 'operationsMintTC', 7, 100) == [0, 0, VENDOR, VENDOR, VENDOR]
+    assert queue.calls == [100, 'latest']

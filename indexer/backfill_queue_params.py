@@ -5,16 +5,16 @@ them once the operation is executed (usually in the same block), so some operati
 params. They are rebuilt here from the input of the tx that queued the operation, as the indexer does now.
 Only `params` of operations whose params are empty is written; nothing else is touched.
 
-usage: python scripts/backfill_queue_params.py <config.json> [--apply]
-       (APP_MONGO_URI / APP_MONGO_DB / APP_CONNECTION_URI override the config, as for the indexer)
+usage: python -m indexer.backfill_queue_params [<config.json>] [--apply]
+  Dry run unless --apply. Config is loaded as app_run_indexer.py does (config.json next to the app, or the
+  given file; then APP_CONFIG, APP_MONGO_URI, APP_MONGO_DB, APP_CONNECTION_URI), so it can run as a one-off
+  ECS task of the indexer task definition with a command override.
 """
 import datetime
 import json
 import logging
 import os
 import sys
-
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 
 from indexer.events import QUEUE_OPERATIONS, build_queue_params, queue_params_empty, queue_params_from_tx_input
 from indexer.tasks import StableIndexerTasks
@@ -25,8 +25,12 @@ log = logging.getLogger('backfill_queue_params')
 def main():
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     apply = '--apply' in sys.argv
-    with open(sys.argv[1]) as f:
+    args = [a for a in sys.argv[1:] if not a.startswith('--')]
+    config_path = args[0] if args else os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', 'config.json')
+    with open(config_path) as f:
         config = json.load(f)
+    if 'APP_CONFIG' in os.environ:
+        config = json.loads(os.environ['APP_CONFIG'])
     if os.environ.get('APP_MONGO_URI'):
         config['mongo']['uri'] = os.environ['APP_MONGO_URI']
     if os.environ.get('APP_MONGO_DB'):

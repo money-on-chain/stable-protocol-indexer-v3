@@ -41,7 +41,8 @@
     "TasksRunner": "0xd99a43ba443068Ea539CeB623aE24e6C9910b975"
   },
   "contracts_white_list": [
-    "0xd99a43ba443068Ea539CeB623aE24e6C9910b975"
+    "0xd99a43ba443068Ea539CeB623aE24e6C9910b975",
+    "0x2d716860110B1D3E13B79789338fd2Cc146158AC"
   ],
   "collateral": [
     {
