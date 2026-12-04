@@ -1106,6 +1106,12 @@ class EventMocQueueOperationQueued(BaseEvent):
                     self.contracts_loaded["MocQueue"][self.bucket_index], queue_getter, d_event["operId_"],
                     d_event["blockNumber"])
             d_params = build_queue_params(fields, raw_params, self.contracts_addresses["TP"])
+            if queue_params_empty(d_params):
+                # MocQueue no longer has them: queued through another contract and executed in the same block
+                # (a block-level read sees the end-of-block state). Don't store the zeroed struct as params.
+                log.warning("Event :: MocQueue_OperationQueued :: bucket: {0} :: operId_: {1} :: params not "
+                            "available (executed in the queuing block?)".format(self.bucket_index, d_event["operId_"]))
+                d_params = dict()
 
         d_oper = OrderedDict()
         d_oper["blockNumber"] = int(parsed["blockNumber"])

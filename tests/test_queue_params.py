@@ -3,6 +3,8 @@ import json
 import os
 from types import SimpleNamespace
 
+import pytest
+
 from web3 import Web3
 
 from indexer.events import (QUEUE_OPERATIONS, build_queue_params, queue_params_empty, queue_params_from_contract,
@@ -106,3 +108,34 @@ def test_contract_read_falls_back_to_latest_if_node_has_no_state():
     queue = FakeQueue(executed_at=108, params=[10, 20, SENDER, RECIPIENT, VENDOR], fail_historical=True)
     assert queue_params_from_contract(queue, 'operationsMintTC', 7, 100) == [0, 0, VENDOR, VENDOR, VENDOR]
     assert queue.calls == [100, 'latest']
+
+
+@pytest.mark.skipif(not os.environ.get("TEST_MONGO_URI"), reason="TEST_MONGO_URI not set")
+def test_handler_does_not_store_zeroed_params_when_queue_already_empty():
+    """Queued through another contract and executed in the same block: MocQueue is empty at the block's
+    end, so the params are unknown. The operation is stored without them, not with zeros."""
+    import datetime
+    import uuid
+    from pymongo import MongoClient
+    from indexer.events import EventMocQueueOperationQueued
+
+    client = MongoClient(os.environ["TEST_MONGO_URI"])
+    db_name = "test_qp_" + uuid.uuid4().hex[:8]
+    helper = SimpleNamespace(mongo_collection=lambda name: client[db_name][name])
+    queue = FakeQueue(executed_at=100, params=[10, 20, SENDER, RECIPIENT, VENDOR])  # gone by the end of block 100
+    handler = EventMocQueueOperationQueued(
+        {}, helper, {"MocQueue": [queue], "Moc": [MOC_CONTRACT]}, {"Moc": [MOC.lower()], "TP": TP_ADDRESSES},
+        [], {}, 0)
+    receipt = {"hash": "0x" + "ab" * 32, "logIndex": 3, "blockNumber": 100, "gas": 1, "gasPrice": 1, "gasUsed": 1,
+               "createdAt": datetime.datetime(2026, 12, 4), "tx_from": SENDER, "tx_to": "0x" + "33" * 20,
+               "tx_input": "0x64099ce1"}
+    event = [{"name": "bucket_", "value": MOC}, {"name": "operId_", "value": 7}, {"name": "operType_", "value": 1}]
+    try:
+        handler.parse_event_and_save(receipt, event)
+        oper = client[db_name]["operations"].find_one({"operId_": 7})
+        assert queue.calls == [100]
+        assert oper["operation"] == "TCMint" and oper["status"] == 0
+        assert "qTC" not in oper["params"] and "sender" not in oper["params"]
+        assert queue_params_empty(oper["params"])  # so a later backfill can fill them in
+    finally:
+        client.drop_database(db_name)
