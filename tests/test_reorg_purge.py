@@ -61,7 +61,10 @@ def seed(helper):
         {"hash": H, "id_event": H + ":0", "blockNumber": N + 2},
         {"hash": OTHER, "id_event": OTHER + ":0", "blockNumber": N + 3},
     ])
-    helper.mongo_collection("operations").insert_one({"hash": H, "operId_": 7, "status": 1})
+    helper.mongo_collection("operations").insert_many([
+        {"hash": H, "operId_": 7, "bucket_index": 0, "status": 1, "params": {"qACmin": "5"}},  # MocQueue op
+        {"hash": H, "id_event": H + ":1", "operation": "Transfer", "status": 1},                # non-queue op
+    ])
 
 
 def test_no_reorg_changes_nothing(helper):
@@ -82,7 +85,10 @@ def test_orphan_remined_at_other_height_is_rebuilt(helper):
     assert canonical is not None
 
     # its derived records were purged (hash match) ...
-    assert helper.mongo_collection("operations").count_documents({"hash": H}) == 0
+    ops = helper.mongo_collection("operations")
+    assert ops.count_documents({"hash": H, "operId_": {"$exists": False}}) == 0
+    # ... except its MocQueue operation: its params can't be rebuilt once executed, the replay updates it in place
+    assert ops.find_one({"hash": H, "operId_": 7})["params"] == {"qACmin": "5"}
     assert helper.mongo_collection("event_MocQueue_OperationQueued").count_documents({"hash": H}) == 0
     # ... so it and every later tx are re-queued for scan_logs to rebuild them
     assert canonical["processed"] is False

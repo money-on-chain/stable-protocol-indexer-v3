@@ -253,10 +253,22 @@ def purge_reorged_block(connection_helper, block_number):
         {"blockNumber": block_number, "blockHash": {"$ne": canonical_hash}}
     )
 
+    # Orphaned txs that were re-mined in a later canonical block (the main scan already indexed that copy)
+    remined = list(collection_raw_transactions.find({"hash": {"$in": orphaned_hashes}}, {"hash": 1, "blockNumber": 1}))
+    remined_hashes = list({tx["hash"] for tx in remined})
+
     db = connection_helper.m_client[connection_helper.config['mongo']['db']]
     for coll_name in db.list_collection_names():
         if coll_name in ('operations', 'omoc_operations', 'lending_user_operations') or coll_name.startswith('event_'):
-            result = db[coll_name].delete_many({"hash": {"$in": orphaned_hashes}})
+            query = {"hash": {"$in": orphaned_hashes}}
+            if coll_name == 'operations' and remined_hashes:
+                # Keep the MocQueue operations of re-mined txs: their params are read from the queue contract
+                # when OperationQueued is processed and are gone once the operation executes, so a rebuild
+                # could not restore them. The replay below updates them in place (upsert by operId_).
+                query = {"$or": [
+                    {"hash": {"$in": [h for h in orphaned_hashes if h not in remined_hashes]}},
+                    {"hash": {"$in": remined_hashes}, "operId_": {"$exists": False}}]}
+            result = db[coll_name].delete_many(query)
             if result.deleted_count:
                 log.warning("[Reorg] Purged {0} record(s) from '{1}'".format(
                     result.deleted_count, coll_name))
@@ -266,7 +278,6 @@ def purge_reorged_block(connection_helper, block_number):
     # just removed the records built from that valid copy too. Re-queue it so scan_logs rebuilds
     # them, together with every tx after it: a later tx (e.g. OperationExecuted) may have updated
     # an operation that was just deleted. Rebuilding is idempotent (upserts by id_event / operId).
-    remined = list(collection_raw_transactions.find({"hash": {"$in": orphaned_hashes}}, {"blockNumber": 1}))
     if remined:
         from_block = min(tx["blockNumber"] for tx in remined)
         result = collection_raw_transactions.update_many(
