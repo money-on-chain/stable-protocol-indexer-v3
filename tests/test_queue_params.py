@@ -1,0 +1,59 @@
+"""Queue params rebuilt from the input of the tx that queued the operation (MocCA call)."""
+import json
+import os
+from types import SimpleNamespace
+
+from web3 import Web3
+
+from indexer.events import QUEUE_OPERATIONS, build_queue_params, queue_params_empty, queue_params_from_tx_input
+
+ABI_PATH = os.path.join(os.path.dirname(__file__), '..', 'indexer', 'abi', 'MocCARC20.abi')
+MOC = Web3.to_checksum_address("0xa27024ed70035e46dba712609fc2afa1c97aa36a")
+SENDER = Web3.to_checksum_address("0x" + "11" * 20)
+RECIPIENT = Web3.to_checksum_address("0x" + "22" * 20)
+VENDOR = "0x0000000000000000000000000000000000000000"
+TP0 = Web3.to_checksum_address("0x" + "aa" * 20)
+TP1 = Web3.to_checksum_address("0x" + "bb" * 20)
+TP_ADDRESSES = [TP0.lower(), TP1.lower()]
+
+with open(ABI_PATH) as f:
+    MOC_CONTRACT = SimpleNamespace(sc=Web3().eth.contract(address=MOC, abi=json.load(f)))
+
+
+def tx_input(fn_name, *args):
+    return MOC_CONTRACT.sc.encode_abi(fn_name, args=list(args))
+
+
+def test_mint_tc_from_input():
+    _, _, fn, fields = QUEUE_OPERATIONS[1]
+    raw = queue_params_from_tx_input(MOC_CONTRACT, MOC.lower(), SENDER, MOC, tx_input(fn, 10, 20, RECIPIENT, VENDOR), fn)
+    assert build_queue_params(fields, raw, TP_ADDRESSES) == {
+        'qTC': '10', 'qACmax': '20', 'sender': SENDER, 'recipient': RECIPIENT, 'vendor': None}  # zero address -> None
+
+
+def test_swap_tp_for_tp_from_input_keeps_field_order():
+    _, _, fn, fields = QUEUE_OPERATIONS[9]
+    raw = queue_params_from_tx_input(MOC_CONTRACT, MOC, SENDER, MOC,
+                                     tx_input(fn, TP1, TP0, 5, 4, 3, RECIPIENT, VENDOR), fn)
+    params = build_queue_params(fields, raw, TP_ADDRESSES)
+    assert list(params) == ['tpFrom', 'tpFromIndex', 'tpTo', 'tpToIndex', 'qTP', 'qTPmin', 'qACmax',
+                            'sender', 'recipient', 'vendor']
+    assert (params['tpFromIndex'], params['tpToIndex'], params['qTPmin']) == (1, 0, '4')
+
+
+def test_not_decoded_when_tx_does_not_call_moc_directly():
+    _, _, fn, _ = QUEUE_OPERATIONS[1]
+    data = tx_input(fn, 10, 20, RECIPIENT, VENDOR)
+    other = "0x" + "33" * 20
+    assert queue_params_from_tx_input(MOC_CONTRACT, MOC, SENDER, other, data, fn) is None   # via another contract
+    assert queue_params_from_tx_input(MOC_CONTRACT, MOC, SENDER, MOC, "0x12345678", fn) is None  # unknown selector
+    # a different MocCA function than the queued operation type
+    assert queue_params_from_tx_input(MOC_CONTRACT, MOC, SENDER, MOC, data, QUEUE_OPERATIONS[2][2]) is None
+
+
+def test_queue_params_empty():
+    assert queue_params_empty(None)
+    assert queue_params_empty({})
+    assert queue_params_empty({'sender': None})
+    assert queue_params_empty({'sender': '0x0000000000000000000000000000000000000000'})
+    assert not queue_params_empty({'sender': SENDER})

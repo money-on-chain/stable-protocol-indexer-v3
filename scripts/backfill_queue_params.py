@@ -1,0 +1,90 @@
+"""Fill in the params of MocQueue operations stored without them.
+
+The indexer used to read queue params from MocQueue when processing OperationQueued, but MocQueue deletes
+them once the operation is executed (usually in the same block), so some operations were stored with empty
+params. They are rebuilt here from the input of the tx that queued the operation, as the indexer does now.
+Only `params` of operations whose params are empty is written; nothing else is touched.
+
+usage: python scripts/backfill_queue_params.py <config.json> [--apply]
+       (APP_MONGO_URI / APP_MONGO_DB / APP_CONNECTION_URI override the config, as for the indexer)
+"""
+import datetime
+import json
+import logging
+import os
+import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+
+from indexer.events import QUEUE_OPERATIONS, build_queue_params, queue_params_empty, queue_params_from_tx_input
+from indexer.tasks import StableIndexerTasks
+
+log = logging.getLogger('backfill_queue_params')
+
+
+def main():
+    logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
+    apply = '--apply' in sys.argv
+    with open(sys.argv[1]) as f:
+        config = json.load(f)
+    if os.environ.get('APP_MONGO_URI'):
+        config['mongo']['uri'] = os.environ['APP_MONGO_URI']
+    if os.environ.get('APP_MONGO_DB'):
+        config['mongo']['db'] = os.environ['APP_MONGO_DB']
+    if os.environ.get('APP_CONNECTION_URI'):
+        config['uri'] = os.environ['APP_CONNECTION_URI']
+
+    tasks = StableIndexerTasks(config)
+    helper = tasks.connection_helper
+    operations = helper.mongo_collection('operations')
+    queued = helper.mongo_collection('event_MocQueue_OperationQueued')
+    raw_transactions = helper.mongo_collection('raw_transactions')
+    moc_contract = tasks.contracts_loaded['Moc'][0]  # same MocCA ABI for every bucket / deployment
+    tp_addresses = tasks.contracts_addresses['TP']
+
+    counts = dict(empty=0, filled=0, no_event=0, no_raw_tx=0, not_decodable=0, unknown_tp=0)
+    query = {"operId_": {"$ne": None}, "status": {"$ne": -4},
+             "$or": [{"params": {"$exists": False}}, {"params": None}, {"params.sender": {"$in": [None, ""]}},
+                     {"params.sender": "0x0000000000000000000000000000000000000000"}]}
+    for oper in operations.find(query):
+        if not queue_params_empty(oper.get('params')):
+            continue
+        counts['empty'] += 1
+        # the OperationQueued of this operation: same operId / bucket, latest one not after the operation's block
+        event_query = {"operId_": oper["operId_"], "blockNumber": {"$lte": oper["blockNumber"]}}
+        if "bucket_index" in oper:
+            event_query["bucket_index"] = oper["bucket_index"]
+        event = queued.find_one(event_query, sort=[("blockNumber", -1)])
+        if not event or event["operType_"] not in QUEUE_OPERATIONS:
+            counts['no_event'] += 1
+            continue
+        raw_tx = raw_transactions.find_one({"hash": event["hash"]})
+        if not raw_tx:
+            counts['no_raw_tx'] += 1
+            continue
+        _, _, moc_function, fields = QUEUE_OPERATIONS[event["operType_"]]
+        raw_params = queue_params_from_tx_input(moc_contract, event["bucket_"], raw_tx["from"], raw_tx["to"],
+                                                raw_tx["input"], moc_function)
+        if raw_params is None:
+            counts['not_decodable'] += 1
+            continue
+        try:
+            d_params = build_queue_params(fields, raw_params, tp_addresses)
+        except ValueError:
+            counts['unknown_tp'] += 1  # TP from an older deployment
+            continue
+        d_params['hash'] = event["hash"]
+        d_params['blockNumber'] = event["blockNumber"]
+        d_params['createdAt'] = event["createdAt"]
+        d_params['lastUpdatedAt'] = datetime.datetime.now()
+        counts['filled'] += 1
+        log.info("operId_ %s bucket %s %s status %s -> %s", oper["operId_"], oper.get("bucket_index"),
+                 oper.get("operation"), oper.get("status"), d_params)
+        if apply:
+            operations.update_one({"_id": oper["_id"]}, {"$set": {"params": d_params}})
+
+    log.info("%s: %s", "APPLIED" if apply else "DRY RUN (use --apply)", counts)
+
+
+if __name__ == '__main__':
+    main()
