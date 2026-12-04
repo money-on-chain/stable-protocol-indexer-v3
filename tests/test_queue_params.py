@@ -27,7 +27,8 @@ def tx_input(fn_name, *args):
 
 def test_mint_tc_from_input():
     _, _, fn, fields = QUEUE_OPERATIONS[1]
-    raw = queue_params_from_tx_input(MOC_CONTRACT, MOC.lower(), SENDER, MOC, tx_input(fn, 10, 20, RECIPIENT, VENDOR), fn)
+    raw = queue_params_from_tx_input(MOC_CONTRACT, MOC.lower(), SENDER, MOC, tx_input(fn, 10, 20, RECIPIENT, VENDOR), fn,
+                                     fields)
     assert build_queue_params(fields, raw, TP_ADDRESSES) == {
         'qTC': '10', 'qACmax': '20', 'sender': SENDER, 'recipient': RECIPIENT, 'vendor': None}  # zero address -> None
 
@@ -35,7 +36,7 @@ def test_mint_tc_from_input():
 def test_swap_tp_for_tp_from_input_keeps_field_order():
     _, _, fn, fields = QUEUE_OPERATIONS[9]
     raw = queue_params_from_tx_input(MOC_CONTRACT, MOC, SENDER, MOC,
-                                     tx_input(fn, TP1, TP0, 5, 4, 3, RECIPIENT, VENDOR), fn)
+                                     tx_input(fn, TP1, TP0, 5, 4, 3, RECIPIENT, VENDOR), fn, fields)
     params = build_queue_params(fields, raw, TP_ADDRESSES)
     assert list(params) == ['tpFrom', 'tpFromIndex', 'tpTo', 'tpToIndex', 'qTP', 'qTPmin', 'qACmax',
                             'sender', 'recipient', 'vendor']
@@ -43,13 +44,28 @@ def test_swap_tp_for_tp_from_input_keeps_field_order():
 
 
 def test_not_decoded_when_tx_does_not_call_moc_directly():
-    _, _, fn, _ = QUEUE_OPERATIONS[1]
+    _, _, fn, fields = QUEUE_OPERATIONS[1]
     data = tx_input(fn, 10, 20, RECIPIENT, VENDOR)
     other = "0x" + "33" * 20
-    assert queue_params_from_tx_input(MOC_CONTRACT, MOC, SENDER, other, data, fn) is None   # via another contract
-    assert queue_params_from_tx_input(MOC_CONTRACT, MOC, SENDER, MOC, "0x12345678", fn) is None  # unknown selector
+    assert queue_params_from_tx_input(MOC_CONTRACT, MOC, SENDER, other, data, fn, fields) is None  # via another contract
+    assert queue_params_from_tx_input(MOC_CONTRACT, MOC, SENDER, MOC, "0x12345678", fn, fields) is None  # unknown selector
     # a different MocCA function than the queued operation type
-    assert queue_params_from_tx_input(MOC_CONTRACT, MOC, SENDER, MOC, data, QUEUE_OPERATIONS[2][2]) is None
+    assert queue_params_from_tx_input(MOC_CONTRACT, MOC, SENDER, MOC, data, QUEUE_OPERATIONS[2][2], fields) is None
+
+
+def test_coinbase_functions_without_qacmax_are_not_decoded():
+    """MocCACoinbase mints/swaps take qACmax from msg.value: decoding them would shift every later field,
+    so they are left to the MocQueue read. Its redeems take every param and are decoded."""
+    with open(ABI_PATH.replace('MocCARC20', 'MocCACoinbase')) as f:
+        coinbase = SimpleNamespace(sc=Web3().eth.contract(address=MOC, abi=json.load(f)))
+    _, _, fn, fields = QUEUE_OPERATIONS[1]  # mintTC(qTC, recipient, vendor)
+    data = coinbase.sc.encode_abi(fn, args=[10, RECIPIENT, VENDOR])
+    assert queue_params_from_tx_input(coinbase, MOC, SENDER, MOC, data, fn, fields) is None
+    _, _, fn, fields = QUEUE_OPERATIONS[2]  # redeemTC(qTC, qACmin, recipient, vendor)
+    data = coinbase.sc.encode_abi(fn, args=[10, 5, RECIPIENT, VENDOR])
+    assert build_queue_params(fields, queue_params_from_tx_input(coinbase, MOC, SENDER, MOC, data, fn, fields),
+                              TP_ADDRESSES) == {'qTC': '10', 'qACmin': '5', 'sender': SENDER,
+                                                'recipient': RECIPIENT, 'vendor': None}
 
 
 def test_queue_params_empty():

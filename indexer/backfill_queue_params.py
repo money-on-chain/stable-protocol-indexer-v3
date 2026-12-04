@@ -16,7 +16,8 @@ import logging
 import os
 import sys
 
-from indexer.events import QUEUE_OPERATIONS, build_queue_params, queue_params_empty, queue_params_from_tx_input
+from indexer.events import (QUEUE_OPERATIONS, build_queue_params, queue_params_empty, queue_params_from_contract,
+                            queue_params_from_tx_input)
 from indexer.tasks import StableIndexerTasks
 
 log = logging.getLogger('backfill_queue_params')
@@ -43,10 +44,9 @@ def main():
     operations = helper.mongo_collection('operations')
     queued = helper.mongo_collection('event_MocQueue_OperationQueued')
     raw_transactions = helper.mongo_collection('raw_transactions')
-    moc_contract = tasks.contracts_loaded['Moc'][0]  # same MocCA ABI for every bucket / deployment
     tp_addresses = tasks.contracts_addresses['TP']
 
-    counts = dict(empty=0, filled=0, no_event=0, no_raw_tx=0, not_decodable=0, unknown_tp=0)
+    counts = dict(empty=0, filled=0, from_input=0, from_contract=0, no_event=0, still_empty=0, unknown_tp=0)
     query = {"operId_": {"$ne": None}, "status": {"$ne": -4},
              "$or": [{"params": {"$exists": False}}, {"params": None}, {"params.sender": {"$in": [None, ""]}},
                      {"params.sender": "0x0000000000000000000000000000000000000000"}]}
@@ -62,20 +62,28 @@ def main():
         if not event or event["operType_"] not in QUEUE_OPERATIONS:
             counts['no_event'] += 1
             continue
+        bucket = event.get("bucket_index", 0)
+        _, queue_getter, moc_function, fields = QUEUE_OPERATIONS[event["operType_"]]
+        raw_params = None
         raw_tx = raw_transactions.find_one({"hash": event["hash"]})
-        if not raw_tx:
-            counts['no_raw_tx'] += 1
-            continue
-        _, _, moc_function, fields = QUEUE_OPERATIONS[event["operType_"]]
-        raw_params = queue_params_from_tx_input(moc_contract, event["bucket_"], raw_tx["from"], raw_tx["to"],
-                                                raw_tx["input"], moc_function)
-        if raw_params is None:
-            counts['not_decodable'] += 1
-            continue
+        if raw_tx:
+            # decoded with the ABI of the event's bucket (RC20 and Coinbase MocCA functions differ)
+            raw_params = queue_params_from_tx_input(tasks.contracts_loaded['Moc'][bucket], event["bucket_"],
+                                                    raw_tx["from"], raw_tx["to"], raw_tx["input"], moc_function, fields)
+        if raw_params is not None:
+            counts['from_input'] += 1
+        else:
+            # queued through another contract, or a function without every param: MocQueue at the queued block
+            raw_params = queue_params_from_contract(tasks.contracts_loaded['MocQueue'][bucket], queue_getter,
+                                                    oper["operId_"], event["blockNumber"])
+            counts['from_contract'] += 1
         try:
             d_params = build_queue_params(fields, raw_params, tp_addresses)
         except ValueError:
             counts['unknown_tp'] += 1  # TP from an older deployment
+            continue
+        if queue_params_empty(d_params):
+            counts['still_empty'] += 1
             continue
         d_params['hash'] = event["hash"]
         d_params['blockNumber'] = event["blockNumber"]

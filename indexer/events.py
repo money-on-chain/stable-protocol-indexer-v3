@@ -955,9 +955,11 @@ QUEUE_ADDRESS_FIELDS = ('tp', 'tpFrom', 'tpTo', 'sender', 'recipient', 'vendor')
 QUEUE_TP_FIELDS = ('tp', 'tpFrom', 'tpTo')
 
 
-def queue_params_from_tx_input(moc_contract, moc_address, tx_from, tx_to, tx_input, moc_function):
-    """Raw queue params (MocQueue struct order) rebuilt from the input of a tx that called the bucket's
-    MocCA directly: moc_function(args..., recipient, vendor), sender = tx.from. None otherwise."""
+def queue_params_from_tx_input(moc_contract, moc_address, tx_from, tx_to, tx_input, moc_function, fields):
+    """Raw queue params (MocQueue struct order, `fields`) rebuilt from the input of a tx that called the
+    bucket's MocCA directly: moc_function(args..., recipient, vendor), sender = tx.from. None otherwise, or
+    if the function does not take every queue param (MocCACoinbase mints/swaps take qACmax from msg.value):
+    the caller then reads them from MocQueue."""
     if not tx_to or not tx_input or tx_to.lower() != moc_address.lower():
         return None
     try:
@@ -967,6 +969,8 @@ def queue_params_from_tx_input(moc_contract, moc_address, tx_from, tx_to, tx_inp
     if fn.fn_name != moc_function:
         return None
     values = [args[i["name"]] for i in fn.abi["inputs"]]
+    if len(values) != len(fields) - 1:  # every queue param but sender
+        return None
     return values[:-2] + [tx_from] + values[-2:]
 
 
@@ -1095,7 +1099,7 @@ class EventMocQueueOperationQueued(BaseEvent):
             operation, queue_getter, moc_function, fields = QUEUE_OPERATIONS[d_event["operType_"]]
             raw_params = queue_params_from_tx_input(
                 self.contracts_loaded["Moc"][self.bucket_index], self.contracts_addresses["Moc"][self.bucket_index],
-                parsed.get("tx_from"), parsed.get("tx_to"), parsed.get("tx_input"), moc_function)
+                parsed.get("tx_from"), parsed.get("tx_to"), parsed.get("tx_input"), moc_function, fields)
             if raw_params is None:
                 # queued through another contract (e.g. an arbitrage bot): read MocQueue at the queued block
                 raw_params = queue_params_from_contract(
