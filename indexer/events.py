@@ -933,6 +933,61 @@ class EventMocQueueUnhandledError(BaseEvent):
         return d_oper, parsed
 
 
+# operType_ -> (operation, MocQueue getter, MocCA function, params in MocQueue struct order).
+# The MocCA function takes the same params without sender (msg.sender).
+QUEUE_OPERATIONS = {
+    1: ('TCMint', 'operationsMintTC', 'mintTC', ['qTC', 'qACmax', 'sender', 'recipient', 'vendor']),
+    2: ('TCRedeem', 'operationsRedeemTC', 'redeemTC', ['qTC', 'qACmin', 'sender', 'recipient', 'vendor']),
+    3: ('TPMint', 'operationsMintTP', 'mintTP', ['tp', 'qTP', 'qACmax', 'sender', 'recipient', 'vendor']),
+    4: ('TPRedeem', 'operationsRedeemTP', 'redeemTP', ['tp', 'qTP', 'qACmin', 'sender', 'recipient', 'vendor']),
+    5: ('TCandTPMint', 'operationsMintTCandTP', 'mintTCandTP',
+        ['tp', 'qTP', 'qACmax', 'sender', 'recipient', 'vendor']),
+    6: ('TCandTPRedeem', 'operationsRedeemTCandTP', 'redeemTCandTP',
+        ['tp', 'qTC', 'qTP', 'qACmin', 'sender', 'recipient', 'vendor']),
+    7: ('TCSwapForTP', 'operationsSwapTCforTP', 'swapTCforTP',
+        ['tp', 'qTC', 'qTPmin', 'qACmax', 'sender', 'recipient', 'vendor']),
+    8: ('TPSwapForTC', 'operationsSwapTPforTC', 'swapTPforTC',
+        ['tp', 'qTP', 'qTCmin', 'qACmax', 'sender', 'recipient', 'vendor']),
+    9: ('TPSwapForTP', 'operationsSwapTPforTP', 'swapTPforTP',
+        ['tpFrom', 'tpTo', 'qTP', 'qTPmin', 'qACmax', 'sender', 'recipient', 'vendor']),
+}
+QUEUE_ADDRESS_FIELDS = ('tp', 'tpFrom', 'tpTo', 'sender', 'recipient', 'vendor')
+QUEUE_TP_FIELDS = ('tp', 'tpFrom', 'tpTo')
+
+
+def queue_params_from_tx_input(moc_contract, moc_address, tx_from, tx_to, tx_input, moc_function):
+    """Raw queue params (MocQueue struct order) rebuilt from the input of a tx that called the bucket's
+    MocCA directly: moc_function(args..., recipient, vendor), sender = tx.from. None otherwise."""
+    if not tx_to or not tx_input or tx_to.lower() != moc_address.lower():
+        return None
+    try:
+        fn, args = moc_contract.sc.decode_function_input(tx_input)
+    except ValueError:
+        return None
+    if fn.fn_name != moc_function:
+        return None
+    values = [args[i["name"]] for i in fn.abi["inputs"]]
+    return values[:-2] + [tx_from] + values[-2:]
+
+
+def build_queue_params(fields, raw_params, tp_addresses):
+    d_params = dict()
+    for field, value in zip(fields, raw_params):
+        if field in QUEUE_ADDRESS_FIELDS:
+            d_params[field] = sanitize_address(value)
+        else:
+            d_params[field] = str(value)
+        if field in QUEUE_TP_FIELDS:
+            # by default the first one
+            d_params[field + 'Index'] = tp_addresses.index(d_params[field].lower()) if d_params[field] else 0
+    return d_params
+
+
+def queue_params_empty(params):
+    return not params or not params.get('sender') or \
+        params.get('sender') == '0x0000000000000000000000000000000000000000'
+
+
 class EventMocQueueOperationQueued(BaseEvent):
 
     def __init__(self,
@@ -1018,132 +1073,20 @@ class EventMocQueueOperationQueued(BaseEvent):
         # write to collection operations as queue operation
         collection = self.connection_helper.mongo_collection('operations')
 
-        # getting the information from the MoCQueue, but take in consideration that
-        # after the execution of the queue this is information is no longer available
+        # Queue params, in MocQueue struct order. Taken from the input of the tx that queued the operation
+        # (deterministic); MocQueue deletes them once the operation is executed, which usually happens in
+        # the same block, so reading them from the contract only works if the tx did not call MocCA directly.
         operation = None
         d_params = dict()
-        if d_event["operType_"] == 1:
-            operation = 'TCMint'
-            raw_params = self.contracts_loaded["MocQueue"][self.bucket_index].sc.functions.operationsMintTC(d_event["operId_"]).call()
-            d_params['qTC'] = str(raw_params[0])
-            d_params['qACmax'] = str(raw_params[1])
-            d_params['sender'] = sanitize_address(raw_params[2])
-            d_params['recipient'] = sanitize_address(raw_params[3])
-            d_params['vendor'] = sanitize_address(raw_params[4])
-        elif d_event["operType_"] == 2:
-            operation = 'TCRedeem'
-            raw_params = self.contracts_loaded["MocQueue"][self.bucket_index].sc.functions.operationsRedeemTC(d_event["operId_"]).call()
-            d_params['qTC'] = str(raw_params[0])
-            d_params['qACmin'] = str(raw_params[1])
-            d_params['sender'] = sanitize_address(raw_params[2])
-            d_params['recipient'] = sanitize_address(raw_params[3])
-            d_params['vendor'] = sanitize_address(raw_params[4])
-        elif d_event["operType_"] == 3:
-            operation = 'TPMint'
-            raw_params = self.contracts_loaded["MocQueue"][self.bucket_index].sc.functions.operationsMintTP(d_event["operId_"]).call()
-            d_params['tp'] = sanitize_address(raw_params[0])
-            if d_params['tp']:
-                d_params['tpIndex'] = self.contracts_addresses["TP"].index(d_params['tp'].lower())
-            else:
-                # by default the first one
-                d_params['tpIndex'] = 0
-            d_params['qTP'] = str(raw_params[1])
-            d_params['qACmax'] = str(raw_params[2])
-            d_params['sender'] = sanitize_address(raw_params[3])
-            d_params['recipient'] = sanitize_address(raw_params[4])
-            d_params['vendor'] = sanitize_address(raw_params[5])
-        elif d_event["operType_"] == 4:
-            operation = 'TPRedeem'
-            raw_params = self.contracts_loaded["MocQueue"][self.bucket_index].sc.functions.operationsRedeemTP(d_event["operId_"]).call()
-            d_params['tp'] = sanitize_address(raw_params[0])
-            if d_params['tp']:
-                d_params['tpIndex'] = self.contracts_addresses["TP"].index(d_params['tp'].lower())
-            else:
-                # by default the first one
-                d_params['tpIndex'] = 0
-            d_params['qTP'] = str(raw_params[1])
-            d_params['qACmin'] = str(raw_params[2])
-            d_params['sender'] = sanitize_address(raw_params[3])
-            d_params['recipient'] = sanitize_address(raw_params[4])
-            d_params['vendor'] = sanitize_address(raw_params[5])
-        elif d_event["operType_"] == 5:
-            operation = 'TCandTPMint'
-            raw_params = self.contracts_loaded["MocQueue"][self.bucket_index].sc.functions.operationsMintTCandTP(d_event["operId_"]).call()
-            d_params['tp'] = sanitize_address(raw_params[0])
-            if d_params['tp']:
-                d_params['tpIndex'] = self.contracts_addresses["TP"].index(d_params['tp'].lower())
-            else:
-                # by default the first one
-                d_params['tpIndex'] = 0
-            d_params['qTP'] = str(raw_params[1])
-            d_params['qACmax'] = str(raw_params[2])
-            d_params['sender'] = sanitize_address(raw_params[3])
-            d_params['recipient'] = sanitize_address(raw_params[4])
-            d_params['vendor'] = sanitize_address(raw_params[5])
-        elif d_event["operType_"] == 6:
-            operation = 'TCandTPRedeem'
-            raw_params = self.contracts_loaded["MocQueue"][self.bucket_index].sc.functions.operationsRedeemTCandTP(d_event["operId_"]).call()
-            d_params['tp'] = sanitize_address(raw_params[0])
-            if d_params['tp']:
-                d_params['tpIndex'] = self.contracts_addresses["TP"].index(d_params['tp'].lower())
-            else:
-                # by default the first one
-                d_params['tpIndex'] = 0
-            d_params['qTC'] = str(raw_params[1])
-            d_params['qTP'] = str(raw_params[2])
-            d_params['qACmin'] = str(raw_params[3])
-            d_params['sender'] = sanitize_address(raw_params[4])
-            d_params['recipient'] = sanitize_address(raw_params[5])
-            d_params['vendor'] = sanitize_address(raw_params[6])
-        elif d_event["operType_"] == 7:
-            operation = 'TCSwapForTP'
-            raw_params = self.contracts_loaded["MocQueue"][self.bucket_index].sc.functions.operationsSwapTCforTP(d_event["operId_"]).call()
-            d_params['tp'] = sanitize_address(raw_params[0])
-            if d_params['tp']:
-                d_params['tpIndex'] = self.contracts_addresses["TP"].index(d_params['tp'].lower())
-            else:
-                # by default the first one
-                d_params['tpIndex'] = 0
-            d_params['qTC'] = str(raw_params[1])
-            d_params['qTPmin'] = str(raw_params[2])
-            d_params['qACmax'] = str(raw_params[3])
-            d_params['sender'] = sanitize_address(raw_params[4])
-            d_params['recipient'] = sanitize_address(raw_params[5])
-            d_params['vendor'] = sanitize_address(raw_params[6])
-        elif d_event["operType_"] == 8:
-            operation = 'TPSwapForTC'
-            raw_params = self.contracts_loaded["MocQueue"][self.bucket_index].sc.functions.operationsSwapTPforTC(d_event["operId_"]).call()
-            d_params['tp'] = sanitize_address(raw_params[0])
-            if d_params['tp']:
-                d_params['tpIndex'] = self.contracts_addresses["TP"].index(d_params['tp'].lower())
-            else:
-                # by default the first one
-                d_params['tpIndex'] = 0
-            d_params['qTP'] = str(raw_params[1])
-            d_params['qTCmin'] = str(raw_params[2])
-            d_params['qACmax'] = str(raw_params[3])
-            d_params['sender'] = sanitize_address(raw_params[4])
-            d_params['recipient'] = sanitize_address(raw_params[5])
-            d_params['vendor'] = sanitize_address(raw_params[6])
-        elif d_event["operType_"] == 9:
-            operation = 'TPSwapForTP'
-            raw_params = self.contracts_loaded["MocQueue"][self.bucket_index].sc.functions.operationsSwapTPforTP(d_event["operId_"]).call()
-            d_params['tpFrom'] = sanitize_address(raw_params[0])
-            if d_params['tpFrom']:
-                d_params['tpFromIndex'] = self.contracts_addresses["TP"].index(d_params['tpFrom'].lower())
-            else:
-                d_params['tpFromIndex'] = 0
-            d_params['tpTo'] = sanitize_address(raw_params[1])
-            if d_params['tpTo']:
-                d_params['tpToIndex'] = self.contracts_addresses["TP"].index(d_params['tpTo'].lower())
-            else:
-                d_params['tpToIndex'] = 0
-            d_params['qTP'] = str(raw_params[2])
-            d_params['qTPmin'] = str(raw_params[3])
-            d_params['qACmax'] = str(raw_params[4])
-            d_params['sender'] = sanitize_address(raw_params[5])
-            d_params['recipient'] = sanitize_address(raw_params[6])
-            d_params['vendor'] = sanitize_address(raw_params[7])
+        if d_event["operType_"] in QUEUE_OPERATIONS:
+            operation, queue_getter, moc_function, fields = QUEUE_OPERATIONS[d_event["operType_"]]
+            raw_params = queue_params_from_tx_input(
+                self.contracts_loaded["Moc"][self.bucket_index], self.contracts_addresses["Moc"][self.bucket_index],
+                parsed.get("tx_from"), parsed.get("tx_to"), parsed.get("tx_input"), moc_function)
+            if raw_params is None:
+                raw_params = getattr(self.contracts_loaded["MocQueue"][self.bucket_index].sc.functions,
+                                     queue_getter)(d_event["operId_"]).call()
+            d_params = build_queue_params(fields, raw_params, self.contracts_addresses["TP"])
 
         d_oper = OrderedDict()
         d_oper["blockNumber"] = int(parsed["blockNumber"])
@@ -1169,12 +1112,17 @@ class EventMocQueueOperationQueued(BaseEvent):
         d_oper["last_block_indexed"] = int(parsed["blockNumber"])
 
         operation = collection.find_one({"operId_": d_oper["operId_"], "bucket_index": d_oper["bucket_index"]})
-        if operation:
-            if operation['status'] >= 1:
-                # if executed don't update
-                log.warning("Event :: MocQueue_OperationQueued :: bucket: {0} :: Skipping writing to database is already in status 1".format(
-                    self.bucket_index))
-                return d_oper, parsed
+        if operation and operation.get('status', TX_STATUS_QUEUED) != TX_STATUS_QUEUED:
+            # already executed / errored (e.g. replayed after a reorg): don't step it back to queued, only
+            # fill in its params if they were lost
+            if queue_params_empty(operation.get('params')) and not queue_params_empty(d_params):
+                collection.update_one({"_id": operation["_id"]}, {"$set": {"params": d_params}})
+                log.warning("Event :: MocQueue_OperationQueued :: bucket: {0} :: operId_: {1} :: params filled in".format(
+                    self.bucket_index, d_oper["operId_"]))
+            else:
+                log.warning("Event :: MocQueue_OperationQueued :: bucket: {0} :: Skipping writing to database is already in status {1}".format(
+                    self.bucket_index, operation.get('status')))
+            return d_oper, parsed
 
         collection.find_one_and_update(
             {"operId_": d_oper["operId_"], "bucket_index": d_oper["bucket_index"]},

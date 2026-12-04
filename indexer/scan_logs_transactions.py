@@ -822,6 +822,10 @@ class ScanLogsTransactions:
         parse_info['createdAt'] = tx_receipt['createdAt']
         parse_info['eventName'] = event_name
         parse_info['logIndex'] = log_index
+        # tx fields some handlers need (not 'from'/'to': they would clash with event fields such as Transfer's)
+        parse_info['tx_from'] = tx_receipt.get('from')
+        parse_info['tx_to'] = tx_receipt.get('to')
+        parse_info['tx_input'] = tx_receipt.get('input')
 
         return parse_info
 
