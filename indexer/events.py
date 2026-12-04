@@ -955,9 +955,11 @@ QUEUE_ADDRESS_FIELDS = ('tp', 'tpFrom', 'tpTo', 'sender', 'recipient', 'vendor')
 QUEUE_TP_FIELDS = ('tp', 'tpFrom', 'tpTo')
 
 
-def queue_params_from_tx_input(moc_contract, moc_address, tx_from, tx_to, tx_input, moc_function):
-    """Raw queue params (MocQueue struct order) rebuilt from the input of a tx that called the bucket's
-    MocCA directly: moc_function(args..., recipient, vendor), sender = tx.from. None otherwise."""
+def queue_params_from_tx_input(moc_contract, moc_address, tx_from, tx_to, tx_input, moc_function, fields):
+    """Raw queue params (MocQueue struct order, `fields`) rebuilt from the input of a tx that called the
+    bucket's MocCA directly: moc_function(args..., recipient, vendor), sender = tx.from. None otherwise, or
+    if the function does not take every queue param (MocCACoinbase mints/swaps take qACmax from msg.value):
+    the caller then reads them from MocQueue."""
     if not tx_to or not tx_input or tx_to.lower() != moc_address.lower():
         return None
     try:
@@ -967,7 +969,22 @@ def queue_params_from_tx_input(moc_contract, moc_address, tx_from, tx_to, tx_inp
     if fn.fn_name != moc_function:
         return None
     values = [args[i["name"]] for i in fn.abi["inputs"]]
+    if len(values) != len(fields) - 1:  # every queue param but sender
+        return None
     return values[:-2] + [tx_from] + values[-2:]
+
+
+def queue_params_from_contract(queue_contract, queue_getter, oper_id, block_number):
+    """Raw queue params read from MocQueue at the block the operation was queued in: they are deleted when
+    it executes, often only a few blocks later, so reading `latest` can already return empty params.
+    Falls back to `latest` if the node can't serve that block's state."""
+    getter = getattr(queue_contract.sc.functions, queue_getter)(oper_id)
+    try:
+        return getter.call(block_identifier=block_number)
+    except Exception as e:
+        log.warning("MocQueue {0}({1}) at block {2} failed ({3}); reading latest".format(
+            queue_getter, oper_id, block_number, e))
+        return getter.call()
 
 
 def build_queue_params(fields, raw_params, tp_addresses):
@@ -1074,19 +1091,27 @@ class EventMocQueueOperationQueued(BaseEvent):
         collection = self.connection_helper.mongo_collection('operations')
 
         # Queue params, in MocQueue struct order. Taken from the input of the tx that queued the operation
-        # (deterministic); MocQueue deletes them once the operation is executed, which usually happens in
-        # the same block, so reading them from the contract only works if the tx did not call MocCA directly.
+        # (deterministic); if the tx did not call MocCA directly, read from MocQueue at the queued block
+        # (they are deleted once the operation executes, which usually happens in the same block).
         operation = None
         d_params = dict()
         if d_event["operType_"] in QUEUE_OPERATIONS:
             operation, queue_getter, moc_function, fields = QUEUE_OPERATIONS[d_event["operType_"]]
             raw_params = queue_params_from_tx_input(
                 self.contracts_loaded["Moc"][self.bucket_index], self.contracts_addresses["Moc"][self.bucket_index],
-                parsed.get("tx_from"), parsed.get("tx_to"), parsed.get("tx_input"), moc_function)
+                parsed.get("tx_from"), parsed.get("tx_to"), parsed.get("tx_input"), moc_function, fields)
             if raw_params is None:
-                raw_params = getattr(self.contracts_loaded["MocQueue"][self.bucket_index].sc.functions,
-                                     queue_getter)(d_event["operId_"]).call()
+                # queued through another contract (e.g. an arbitrage bot): read MocQueue at the queued block
+                raw_params = queue_params_from_contract(
+                    self.contracts_loaded["MocQueue"][self.bucket_index], queue_getter, d_event["operId_"],
+                    d_event["blockNumber"])
             d_params = build_queue_params(fields, raw_params, self.contracts_addresses["TP"])
+            if queue_params_empty(d_params):
+                # MocQueue no longer has them: queued through another contract and executed in the same block
+                # (a block-level read sees the end-of-block state). Don't store the zeroed struct as params.
+                log.warning("Event :: MocQueue_OperationQueued :: bucket: {0} :: operId_: {1} :: params not "
+                            "available (executed in the queuing block?)".format(self.bucket_index, d_event["operId_"]))
+                d_params = dict()
 
         d_oper = OrderedDict()
         d_oper["blockNumber"] = int(parsed["blockNumber"])
